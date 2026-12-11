@@ -3,6 +3,12 @@
 不支援 Git Submodule，改用複製檔案的方式併入，跟 shared-core 的 auth.py/database.py
 是同一套處理原則）。這支頁面只在最上面加了「登入身分檢查」跟「SOP 下載按鈕」兩塊，
 中間到最後全部是原本 car-expense-app/app.py 的內容，沒有更動任何辨識/匯出邏輯。
+
+同步紀錄（20261012）：併入 car-expense-app f527333 的更新——新增「手動新增行程（無停車
+發票）」（日期選擇器＋地點/事由/公里數/回數票/停車費，輸出 Excel 時跟發票行程依日期合併
+排序，同日發票在前，明細超過範本 22 列會擋下）；支出憑單 G9／G17 金額改成公式連動
+（G9 連到第一頁 C28、G17=SUM(G9:G16)，開檔時完整重算），並補正範本 E27 只加總到第 25 列
+的問題。版本號維持由 get_git_version() 自動帶入 git commit hash。
 """
 import base64
 import datetime
@@ -41,6 +47,9 @@ if not st.session_state.get("logged_in"):
 log_page_open("私車公用報支")
 
 APP_VERSION = get_git_version()
+
+# Excel 範本「私車公用補助申請單」明細列只有第 5~26 列，最多 22 筆
+EXCEL_MAX_DETAIL_ROWS = 22
 
 st.set_page_config(
     page_title=f"私車公用補助單自動化工具 ({APP_VERSION})",
@@ -869,8 +878,80 @@ if has_files and real_user_name and user_dept:
             f"成功辨識 {tot_count} 筆單據資料（停車: {len(parsed_parking)} 筆，加油: {len(parsed_gas)} 筆）！"
         )
 
+_MANUAL_FIELD_PREFIXES = ("mdate", "mloc", "mkm", "mtoll", "mpark", "mreason")
+
+
+def add_manual_trip():
+    new_id = st.session_state.get("manual_next_id", 0)
+    st.session_state["manual_next_id"] = new_id + 1
+    st.session_state.setdefault("manual_trip_ids", []).append(new_id)
+
+
+def remove_manual_trip(trip_id):
+    ids = st.session_state.get("manual_trip_ids", [])
+    if trip_id in ids:
+        ids.remove(trip_id)
+    for prefix in _MANUAL_FIELD_PREFIXES:
+        st.session_state.pop(f"{prefix}_{trip_id}", None)
+
+
+def render_manual_trips():
+    """顯示「手動新增行程（無停車發票）」區塊，回傳手動行程的明細清單（格式同發票行程）。
+    有去客戶端但沒有停車發票的行程，可自行新增日期與各欄位，輸出 Excel 時會跟發票行程
+    合併、依日期排序。"""
+    st.markdown("---")
+    st.markdown("**➕ 手動新增行程（無停車發票）**")
+    st.caption("有去客戶端但沒有停車發票時，在這裡自行新增日期與內容，輸出 Excel 會依日期自動排序。")
+
+    manual_details = []
+    today = get_taipei_now().date()
+
+    for n, trip_id in enumerate(st.session_state.get("manual_trip_ids", []), start=1):
+        st.markdown(f"**手動行程 {n}**")
+        a1, a2, a3 = st.columns(3)
+        trip_date = a1.date_input("日期", value=today, key=f"mdate_{trip_id}")
+        loc_val = a2.text_input(
+            "地點", placeholder="例如：客戶端", key=f"mloc_{trip_id}"
+        )
+        reason_val = a3.text_input(
+            "事由", placeholder="例如：拜訪客戶", key=f"mreason_{trip_id}"
+        )
+        b1, b2, b3, b4 = st.columns([1, 1, 1, 0.8])
+        km_val = int(b1.number_input("公里數", value=0, step=1, min_value=0, key=f"mkm_{trip_id}"))
+        toll_val = int(b2.number_input("回數票", value=0, step=1, min_value=0, key=f"mtoll_{trip_id}"))
+        park_val = int(b3.number_input("停車費", value=0, step=1, min_value=0, key=f"mpark_{trip_id}"))
+        with b4:
+            st.markdown("<div style='height: 1.9rem'></div>", unsafe_allow_html=True)
+            st.button(
+                "\U0001F5D1 刪除",
+                key=f"mdel_{trip_id}",
+                on_click=remove_manual_trip,
+                args=(trip_id,),
+            )
+
+        manual_details.append(
+            {
+                "date": trip_date.strftime("%Y/%m/%d"),
+                "location": loc_val,
+                "km": km_val,
+                "parking": park_val,
+                "toll": toll_val,
+                "reason": reason_val,
+            }
+        )
+
+    st.button("➕ 新增一筆行程", key="add_manual_trip", on_click=add_manual_trip)
+    return manual_details
+
+
+manual_details = render_manual_trips()
+
 # 5. 補充欄位與匯出 Excel / Word
-if "parsed_parking" in st.session_state or "parsed_gas" in st.session_state:
+if (
+    "parsed_parking" in st.session_state
+    or "parsed_gas" in st.session_state
+    or manual_details
+):
     parking_receipts = st.session_state.get("parsed_parking", [])
     gas_receipts = st.session_state.get("parsed_gas", [])
 
@@ -1009,9 +1090,14 @@ if "parsed_parking" in st.session_state or "parsed_gas" in st.session_state:
             )
     else:
         details = []
-        st.info(
-            "\U0001F4A1 目前未上傳停車發票，匯出 Excel 功能將暫跳過，但 Word 憑證仍可正常整合產出！"
-        )
+        if not manual_details:
+            st.info(
+                "\U0001F4A1 目前未上傳停車發票，匯出 Excel 功能將暫跳過，但 Word 憑證仍可正常整合產出！"
+            )
+
+    # 發票行程 + 手動行程合併後依日期排序；Python 排序是穩定排序，發票行程先放進清單，
+    # 所以同一天的發票行程會排在手動行程前面。
+    details = sorted(details + manual_details, key=lambda d: d["date"])
 
     st.markdown(" ")
     btn_col1, btn_col2 = st.columns(2)
@@ -1020,7 +1106,12 @@ if "parsed_parking" in st.session_state or "parsed_gas" in st.session_state:
     with btn_col1:
         if st.button("\U0001F680 產出 Excel 報銷檔案"):
             if len(details) == 0:
-                st.warning("\u26A0\uFE0F 請先上傳並填寫至少一筆停車發票明細！")
+                st.warning("\u26A0\uFE0F 請先上傳並填寫至少一筆停車發票明細，或手動新增一筆行程！")
+            elif len(details) > EXCEL_MAX_DETAIL_ROWS:
+                st.error(
+                    f"明細共 {len(details)} 筆，超過 Excel 範本上限 {EXCEL_MAX_DETAIL_ROWS} 筆，"
+                    "請減少筆數或分開兩份申請。"
+                )
             else:
                 log_usage("私車公用報支", "產表")
 
@@ -1058,13 +1149,15 @@ if "parsed_parking" in st.session_state or "parsed_gas" in st.session_state:
                     last_date = details[-1]["date"]
                     set_cell_value(ws2, "A9", f"{first_date}~{last_date}交通費用")
 
-                    tot_km = sum(item["km"] for item in details)
-                    tot_parking = sum(item["parking"] for item in details)
-                    tot_toll = sum(item["toll"] for item in details)
-                    grand_total = (tot_km * 6) + tot_parking + tot_toll
-
-                    set_cell_value(ws2, "G9", grand_total)
-                    set_cell_value(ws2, "G17", grand_total)
+                    # 金額不寫死數字，改用公式連動：第一頁「金額」(C28) 本來就是公式
+                    # (公里數×6+停車費+回數票)，支出憑單 G9 連到它、G17 小計加總 G9:G16，
+                    # 這樣之後在 Excel 裡手動改明細，總額會跟著變。
+                    # 範本 E27 原本只加總 E5:E25，漏掉第 26 列(第 22 筆)的停車費，順手補正。
+                    set_cell_value(ws1, "E27", "=SUM(E5:E26)")
+                    set_cell_value(ws2, "G9", f"='{ws1.title}'!C28")
+                    set_cell_value(ws2, "G17", "=SUM(G9:G16)")
+                    # openpyxl 不會算公式的快取值，要求 Excel 開檔時完整重算，避免顯示 0
+                    wb.calculation.fullCalcOnLoad = True
 
                     output_date = get_taipei_now().strftime("%Y%m%d")
                     # 檔名使用純中文真實全名
