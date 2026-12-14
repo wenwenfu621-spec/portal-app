@@ -62,6 +62,7 @@ import config
 import excel_reader
 from excel_utils import cell_ref_to_rc
 from models import ExpenseRow, MealDetailEntry, TripHeader
+from xls_panes import restore_frozen_panes
 
 _JOB_LOCK = threading.Lock()
 
@@ -457,7 +458,8 @@ def write_expense_rows(
     try:
         _run_worker(job)
         with open(out_path, "rb") as f:
-            return f.read()
+            # LibreOffice 轉出會弄丟部分分頁的凍結旗標、導致分頁列消失，見 xls_panes.py。
+            return restore_frozen_panes(f.read())
     finally:
         for p in (in_path, out_path):
             for _ in range(5):

@@ -8,5 +8,6 @@ pillow>=10.0
 pillow-heif>=0.18
 requests
 xlrd==2.0.2
+olefile>=0.46
 python-dotenv>=1.0
 gspread>=6.0
